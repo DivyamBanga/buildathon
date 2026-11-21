@@ -288,7 +288,12 @@ def _analyze_python(plan: Plan, patch: patchlib.FilePatch, covmap: CovMap, root:
                 if span is not None:
                     new_first = patch.new_line(first)
                     new_last = patch.new_line(span[1])
-                    if new_first is not None and new_last is not None and new_last >= new_first:
+                    if (
+                        new_first is not None
+                        and new_last is not None
+                        and new_last >= new_first
+                        and new.co_firstlineno == new_first
+                    ):
                         if pydiff.last_line(new) > new_last or pydiff.last_line(old) > span[1]:
                             # The function goes on past what was its last line: statements
                             # were added at its end (or the recorded span ends early). They
@@ -545,6 +550,13 @@ def _test_file_rules(plan: Plan, patch: patchlib.FilePatch, covmap: CovMap) -> N
         return
     if patch.old_text is None:
         return
+    if pydiff.edit_leaves_state(patch.old_text, patch.new_text or ""):
+        # The edit touches a store outside the locals, or code that runs as cleanup
+        # (tearDown, finally, addCleanup): what the test leaves behind, or no longer
+        # puts back, reaches the tests that run after it in the whole suite.
+        plan.select_all = True
+        plan.note(f"{path}: an edited line stores outside its locals or runs as cleanup")
+        return
     touched = "".join(row for hunk in patch.hunks for row in hunk[4] if row[:1] in "+-")
     if _PYTEST_ONLY.search(touched):
         # Added or removed lines that speak to pytest (marks, skips, fixtures, the
@@ -634,4 +646,5 @@ def analyze(commit: str, text: str, covmap: CovMap, root: str, loaded) -> Plan:
         except Exception as error:
             plan.select_all = True
             plan.note(f"{path}: analysis raised {error!r}")
+    pydiff.forget_trees()
     return plan
