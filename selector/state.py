@@ -233,7 +233,7 @@ class Comparer:
 
     # ---- reporting -------------------------------------------------------
 
-    def report(self, owner: tuple, attribute: str, reason: str, function=None) -> None:
+    def report(self, owner: tuple, attribute: str, reason: str, function=None, entries=None) -> None:
         kind, module, qualname = owner
         path = ""
         first = 0
@@ -244,7 +244,8 @@ class Comparer:
             if code.co_filename.startswith(self.old_root):
                 path = code.co_filename[len(self.old_root):]
                 first = code.co_firstlineno
-        self.differences.append([kind, module, qualname, attribute, reason, owner_path, path, first])
+        # `entries`: for a table that differs entry by entry, the names of those entries (see changed_entries).
+        self.differences.append([kind, module, qualname, attribute, reason, owner_path, path, first, entries])
         if self.explain:
             self.differences[-1].append(self.why)
             self.why = ""
@@ -373,11 +374,45 @@ class Comparer:
         if isinstance(value, type):
             return ("class", value.__module__, value.__qualname__)
         if kind is tuple or kind is frozenset:
-            parts = [self._token(item) for item in value]
+            parts = [Comparer._token(self, item) for item in value]
             if any(part is None for part in parts):
                 return None
             return (kind.__name__, tuple(parts) if kind is tuple else frozenset(parts))
         return None
+
+    def changed_entries(self, a, b) -> list | None:
+        """For two dicts (or two sets) that differ: the names of the keys (members)
+        that one has and the other lacks, or that hold another value.
+
+        None when that cannot be told entry by entry: another kind of container,
+        or a key that has no name of its own. The order of the entries is not
+        part of this: only something that walks the whole table can see it.
+        """
+        kind = type(a)
+        if kind is not type(b) or kind not in (dict, set, frozenset):
+            return None
+        sides = []
+        for table in (a, b):
+            named: dict = {}
+            for key in table:
+                token = self._token(key)
+                if token is None or token in named:
+                    return None
+                named[token] = (key, table[key] if kind is dict else key)
+            sides.append(named)
+        left, right = sides
+        names: set = set()
+        for token in list(left) + [token for token in right if token not in left]:
+            if token in left and token in right and self.same(left[token][1], right[token][1]):
+                continue
+            for side in sides:
+                if token in side:
+                    # Every name an equal key could be looked up under (see key_names).
+                    found = key_names(side[token][0])
+                    if found is None:
+                        return None
+                    names |= found
+        return sorted(names)
 
     def _members(self, a, b) -> bool:
         if len(a) != len(b):
@@ -422,7 +457,7 @@ class Comparer:
             return self._members(a, b)
         if isinstance(a, types.FunctionType):
             reason = self.function_difference(a, b)
-            if reason in ("code", "defaults", "closure"):
+            if reason in ("code", "defaults", "closure", "code+defaults", "code+closure"):
                 # Held somewhere (a table entry, a partial, a closure): whoever
                 # uses it runs it, so it is reported as a changed function and
                 # not as a changed value of whatever holds it.
@@ -548,18 +583,24 @@ class Comparer:
         return len(inner_a) == len(inner_b) and all(self.codes_same(x, y) for x, y in zip(inner_a, inner_b))
 
     def function_difference(self, a, b) -> str | None:
-        """None when the two functions behave alike, else what sets them apart."""
+        """None when the two functions behave alike, else what sets them apart.
+
+        "code" means the code and nothing else: a function whose code differs
+        and whose defaults, closure or attributes differ as well is
+        "code+defaults", "code+closure" or "code+attributes". The lines of a
+        changed body say who runs the change; another default or captured
+        value is seen by every call, whatever lines it runs.
+        """
         if a.__name__ != b.__name__ or a.__qualname__ != b.__qualname__ or a.__module__ != b.__module__:
             return "name"
-        if not self.codes_same(a.__code__, b.__code__):
-            return "code"
+        prefix = "" if self.codes_same(a.__code__, b.__code__) else "code+"
         if not self.same(a.__defaults__, b.__defaults__) or not self.same(a.__kwdefaults__, b.__kwdefaults__):
-            return "defaults"
+            return prefix + "defaults"
         if not self._cells(a.__closure__, b.__closure__):
-            return "closure"
+            return prefix + "closure"
         if not self._mapping(a.__dict__, b.__dict__, ordered=False):
-            return "attributes"
-        return None
+            return prefix + "attributes"
+        return "code" if prefix else None
 
     # ---- walking the namespaces --------------------------------------------
 
@@ -584,8 +625,8 @@ class Comparer:
                 return None
             if reason == "code":
                 return ("function-code", function_a)
-            if reason in ("defaults", "closure"):
-                # Only a call reads these.
+            if reason in ("defaults", "closure", "code+defaults", "code+closure"):
+                # Only a call reads these, and any call does.
                 return ("function-meta", function_a)
             # Another name, or other attributes set on it: those can be read without calling it.
             return ("value", None)
@@ -611,7 +652,8 @@ class Comparer:
                 continue
             found = self._difference(value_a, value_b)
             if found is not None:
-                self.report(owner, key, found[0], found[1])
+                entries = self.changed_entries(value_a, value_b) if found[0] == "value" else None
+                self.report(owner, key, found[0], found[1], entries)
 
     def _class(self, a: type, b: type, module_name: str) -> None:
         owner = ("class", module_name, a.__qualname__)
@@ -646,6 +688,65 @@ class Comparer:
                 reported.add(key)
                 self.report(("module", function.__module__, ""), function.__qualname__, reason, function)
         return self.differences
+
+
+def _plain_key(key):
+    """What a key is to a dict: the same for any two keys a dict would take for one.
+
+    A dict finds an entry by hash and ==, and sqlglot has keys that are equal
+    across types: a member of an enum that is also a str or an int equals
+    its value, and 1 == True == 1.0. Returns None for a key that cannot be
+    named, and for a class whose metaclass defines its own equality (a dialect
+    class equals the string that names it).
+    """
+    kind = type(key)
+    if isinstance(key, str) and (kind is str or isinstance(key, enum.Enum)):
+        return ("str", repr(str.__str__(key)))
+    if isinstance(key, (bool, int, float)) and (kind in (bool, int, float) or isinstance(key, enum.Enum)):
+        number = float(key) if isinstance(key, float) else int(key)
+        if isinstance(number, float) and number.is_integer():
+            number = int(number)
+        return ("num", repr(number))
+    if kind is complex:
+        return _plain_key(key.real) if key.imag == 0 else ("complex", repr(key))
+    if kind in _PLAIN:
+        return (kind.__name__, repr(key))
+    if isinstance(key, enum.Enum):
+        return ("enum", kind.__module__, kind.__qualname__, key.name)
+    if isinstance(key, type):
+        if type(key).__eq__ is not type.__eq__ or type(key).__hash__ is not type.__hash__:
+            return None
+        return ("class", key.__module__, key.__qualname__)
+    if kind is tuple or kind is frozenset:
+        parts = [_plain_key(item) for item in key]
+        if any(part is None for part in parts):
+            return None
+        return (kind.__name__, tuple(parts) if kind is tuple else frozenset(parts))
+    return None
+
+
+def key_names(key) -> frozenset | None:
+    """The names of a key of a table (dict, set): the one the comparison gives
+    it, and the one any equal key shares with it (see _plain_key).
+
+    Whoever looked a key up and whoever changed an entry mean the same entry
+    when their names intersect. None: the key cannot be named, the table
+    counts as a whole.
+    """
+    plain = _plain_key(key)
+    token = Comparer._token(None, key)
+    if plain is None or token is None:
+        return None
+    return frozenset((token_text(token), token_text(plain)))
+
+
+def token_text(token) -> str:
+    """A token of Comparer._token as text, the same in every process."""
+    if token[0] == "frozenset":
+        return "frozenset(" + ",".join(sorted(token_text(part) for part in token[1])) + ")"
+    if token[0] == "tuple":
+        return "(" + ",".join(token_text(part) for part in token[1]) + ")"
+    return ":".join(token)
 
 
 def watchable(cls: type, name: str, value) -> bool:
