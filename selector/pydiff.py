@@ -755,7 +755,11 @@ def new_global_effects(old_text: str, new_text: str) -> bool:
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return False
     old_found = Counter(_global_effects(old_tree)) if old_tree is not None else Counter()
-    new_found = Counter(_global_effects(new_tree))
+    # A module-level `NAME = re.compile("...")` is named like the builtin that runs
+    # text, but it only builds a pattern (see _harmless_constant).
+    regex = _binds_re_module(new_tree)
+    kept = [s for s in new_tree.body if not (isinstance(s, ast.Assign) and _harmless_constant(s, regex))]
+    new_found = Counter(_global_effects(ast.Module(body=kept, type_ignores=[])))
     return any(count > old_found[signature] for signature, count in new_found.items())
 
 
@@ -979,7 +983,185 @@ def edit_leaves_state(old_text: str, new_text: str) -> bool:
     return _stores_state_in(old_tree, removed, new_tree, False) or _stores_state_in(new_tree, added, old_tree, True)
 
 
-def _only_new_definitions(old_body: list, new_body: list, known: set, prefix: str, taken: tuple) -> bool:
+_TEST_PACKAGES = ("unittest", "tests")
+
+
+def _plain_base(base, kinds: dict) -> bool:
+    """A base that exists when the class statement runs and does nothing when it is subclassed:
+    `object`, `unittest.TestCase`, a plain class the module defined further up, or a name
+    imported from unittest or the tests that reads as a class (`TestCase`, `Validator`; not
+    `mock`, not `load`). `kinds` says what each name is bound to at that point of the module."""
+    if isinstance(base, ast.Name):
+        kind = kinds.get(base.id)
+        if kind is None:
+            return base.id == "object"
+        return kind == "class" or (kind == "imported" and base.id[:1].isupper() and not base.id.isupper())
+    return (
+        isinstance(base, ast.Attribute)
+        and base.attr == "TestCase"
+        and isinstance(base.value, ast.Name)
+        and base.value.id == "unittest"
+        and kinds.get("unittest") == "unittest"
+    )
+
+
+def _importable_bases(module_body: list, statement) -> bool:
+    """Can this new class statement run where it stands in the module?
+
+    A name nothing binds is a NameError and a module or a function as a base a TypeError,
+    for the whole file, when the module is imported; two bases may have no consistent
+    method resolution order. So: at most one base, and one that `_plain_base` accepts with
+    what the statements above it bind (a base defined further down does not exist yet).
+    """
+    if len(statement.bases) > 1:
+        return False
+    if not statement.bases:
+        return True
+    kinds: dict = {}
+    for node in module_body:
+        if node is statement:
+            return _plain_base(statement.bases[0], kinds)
+        if isinstance(node, ast.ClassDef):
+            plain = (
+                not node.keywords
+                and not node.decorator_list
+                and len(node.bases) <= 1
+                and all(_plain_base(base, kinds) for base in node.bases)
+                and not any(getattr(member, "name", "") == "__init_subclass__" for member in node.body)
+            )
+            kinds[node.name] = "class" if plain else "other"
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            kinds[node.name] = "other"
+        elif isinstance(node, ast.ImportFrom):
+            if any(alias.name == "*" for alias in node.names):
+                return False  # it may rebind any name
+            first_party = not node.level and (node.module or "").split(".", 1)[0] in _TEST_PACKAGES
+            for alias in node.names:
+                kinds[alias.asname or alias.name] = "imported" if first_party else "other"
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".", 1)[0]
+                plain = alias.asname is None and bound == "unittest"
+                kinds[bound] = "unittest" if plain else "other"
+        else:
+            for inner in ast.walk(node):
+                if isinstance(inner, ast.Name) and isinstance(inner.ctx, (ast.Store, ast.Del)):
+                    kinds[inner.id] = "other"
+                elif isinstance(inner, ast.alias):
+                    kinds[(inner.asname or inner.name).split(".", 1)[0]] = "other"
+                elif isinstance(inner, _DEFS):
+                    kinds[inner.name] = "other"
+    return False  # not a statement of the module itself
+
+
+def _hashable_literal(node) -> bool:
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        value = getattr(node.operand, "value", None)
+        return isinstance(node.operand, ast.Constant) and isinstance(value, (int, float, complex)) and not isinstance(value, bool)
+    if isinstance(node, ast.Tuple):
+        return all(_hashable_literal(item) for item in node.elts)
+    return False
+
+
+def _literal(node) -> bool:
+    """A value that is built without calling anything: a constant, or a tuple,
+    list, set or dict of such (set members and dict keys hashable, no unpacking)."""
+    if _hashable_literal(node):
+        return True
+    if isinstance(node, (ast.Tuple, ast.List)):
+        return all(_literal(item) for item in node.elts)
+    if isinstance(node, ast.Set):
+        return all(_hashable_literal(item) for item in node.elts)
+    if isinstance(node, ast.Dict):
+        return all(key is not None and _hashable_literal(key) for key in node.keys) and all(
+            _literal(value) for value in node.values
+        )
+    return False
+
+
+def _regex_flags(node) -> bool:
+    if isinstance(node, ast.Constant):
+        return isinstance(node.value, int) and not isinstance(node.value, bool)
+    if isinstance(node, ast.Attribute):
+        return isinstance(node.value, ast.Name) and node.value.id == "re" and node.attr.isupper()
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return _regex_flags(node.left) and _regex_flags(node.right)
+    return False
+
+
+def _regex_literal(node) -> bool:
+    """`re.compile` of a constant pattern, with constant flags at most."""
+    if not isinstance(node, ast.Call):
+        return False
+    callee = node.func
+    if not (
+        isinstance(callee, ast.Attribute)
+        and callee.attr == "compile"
+        and isinstance(callee.value, ast.Name)
+        and callee.value.id == "re"
+    ):
+        return False
+    if not 1 <= len(node.args) <= 2 or any(keyword.arg != "flags" for keyword in node.keywords):
+        return False
+    pattern = node.args[0]
+    if not isinstance(pattern, ast.Constant) or not isinstance(pattern.value, (str, bytes)):
+        return False
+    flags = list(node.args[1:]) + [keyword.value for keyword in node.keywords]
+    return len(flags) <= 1 and all(_regex_flags(flag) for flag in flags)
+
+
+def _binds_re_module(tree) -> bool:
+    """True when the name `re` is bound in the module by `import re` and by nothing else."""
+    imported = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "re" and alias.asname in (None, "re"):
+                    imported = True
+                elif (alias.asname or alias.name.split(".")[0]) == "re":
+                    return False
+        elif isinstance(node, ast.ImportFrom):
+            if any((alias.asname or alias.name) in ("re", "*") for alias in node.names):
+                return False
+        elif isinstance(node, ast.Name) and node.id == "re" and isinstance(node.ctx, (ast.Store, ast.Del)):
+            return False
+        elif isinstance(node, ast.arg) and node.arg == "re":
+            return False
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == "re":
+            return False
+        elif isinstance(node, (ast.Global, ast.Nonlocal)) and "re" in node.names:
+            return False
+        elif isinstance(node, ast.ExceptHandler) and node.name == "re":
+            return False
+    return imported
+
+
+# Names a test module must not gain as plain constants: pytest and unittest read them.
+_MODULE_READ_BY_RUNNERS = _MODULE_HOOKS + ("pytest", "collect", "load_tests")
+
+
+def _harmless_constant(statement, regex: bool) -> bool:
+    """`NAME = value` at the top of a test module, where building the value can
+    do nothing but give a value: a constant, a tuple, list, set or dict of
+    constants, or (when `regex`: the module's `re` is the standard one)
+    `re.compile` of a constant pattern. At worst it raises, and then only this
+    file cannot be imported. Not under a name pytest or unittest reads from a
+    module, nor a dunder."""
+    if not isinstance(statement, ast.Assign):
+        return False
+    for target in statement.targets:
+        if not isinstance(target, ast.Name):
+            return False
+        name = target.id
+        if name.startswith("__") or name.lower().startswith(_MODULE_READ_BY_RUNNERS):
+            return False
+    return _literal(statement.value) or (regex and _regex_literal(statement.value))
+
+
+def _only_new_definitions(old_body: list, new_body: list, known: set, prefix: str, taken: tuple, module=None) -> bool:
+    """`module`: the whole body of the new module when `new_body` leaves part of it out."""
     import unittest
 
     old_names = _bound_names(old_body)
@@ -1018,6 +1200,8 @@ def _only_new_definitions(old_body: list, new_body: list, known: set, prefix: st
         elif isinstance(statement, ast.ClassDef):
             if statement.decorator_list or statement.keywords or name in module_taken:
                 return False
+            if not _importable_bases(new_body if module is None else module, statement):
+                return False
             for member in statement.body:
                 simple = isinstance(member, ast.Pass) or _is_docstring(member) or _plain_function(member, True)
                 if isinstance(member, ast.Assign) and isinstance(member.value, ast.Constant):
@@ -1035,41 +1219,53 @@ def _only_new_definitions(old_body: list, new_body: list, known: set, prefix: st
 _KNOWN_PACKAGES = ("sqlglot", "tests", "pytest", "unittest", "duckdb", "pandas", "numpy")
 
 
-def harmless_new_test_module(text: str) -> bool:
+def harmless_new_test_module(text: str, import_ok=None) -> bool:
     """True when a brand-new test file can only add tests of its own.
 
     pytest imports every test file it finds, so a new one runs at collection.
     This accepts a file made of imports of the standard library, of sqlglot,
     of the existing tests or of the installed test tools, plus plain classes
-    and functions. Importing those modules does nothing a test file of the
-    pinned commit does not already do, and defining classes and functions does
-    nothing at all. Anything else at module level could change what the
-    existing tests see.
+    and functions, and module-level constants (`NAME = value` with a value
+    built without calling anything, or `re.compile` of a constant pattern:
+    see _harmless_constant). Importing those modules does nothing a test file
+    of the pinned commit does not already do, and defining classes, functions
+    and constants does nothing to anything else. Anything else at module level
+    could change what the existing tests see. `import_ok(module, names)` (names
+    None for `import module`) is asked about every import and says False for one
+    that is certain to fail: a file that cannot be imported is not one that only
+    adds tests.
     """
     import sys
 
     try:
-        tree = ast.parse(text)
+        tree = _parse(text)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return False
+    regex = _binds_re_module(tree)
     body = []
     for statement in tree.body:
         if _is_docstring(statement) or isinstance(statement, ast.Pass):
+            continue
+        if _harmless_constant(statement, regex):
             continue
         if isinstance(statement, (ast.Import, ast.ImportFrom)):
             if isinstance(statement, ast.ImportFrom):
                 if statement.level or not statement.module:
                     return False
                 modules = [statement.module]
+                names = [alias.name for alias in statement.names]
             else:
                 modules = [alias.name for alias in statement.names]
+                names = None
             for module in modules:
                 top = module.split(".", 1)[0]
                 if top not in _KNOWN_PACKAGES and top not in sys.stdlib_module_names:
                     return False
+                if import_ok is not None and not import_ok(module, names):
+                    return False
             continue
         body.append(statement)
-    return _only_new_definitions([], body, set(), "", (frozenset(), frozenset()))
+    return _only_new_definitions([], body, set(), "", (frozenset(), frozenset()), tree.body)
 
 
 def coding_cookie(text: str) -> str:

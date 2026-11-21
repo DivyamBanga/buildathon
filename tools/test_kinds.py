@@ -104,6 +104,66 @@ expect("E: harmless new module with a store", pydiff.harmless_new_test_module(
 expect("E: harmless new module", pydiff.harmless_new_test_module(
     "import os\n\n\ndef test_a():\n    x = os.sep\n    assert x\n"), True)
 
+# module-level constants of a new test file: values built without calling anything, and re.compile of a constant
+NEW_FILE = "import re\nimport unittest\n\n{}\n\n\nclass TestZ(unittest.TestCase):\n    def test_a(self):\n        self.assertTrue(True)\n"
+for label, constant, want in (
+    ("a number", "LIMIT = 3", True),
+    ("a negative number", "LIMIT = -3", True),
+    ("a string", "SQL = 'SELECT 1'", True),
+    ("None", "CACHE = None", True),
+    ("two names", "A = B = 'x'", True),
+    ("a tuple of constants", "CASES = ('a', 1, (2.5, None))", True),
+    ("a list of tuples", "CASES = [('a', 'b'), ('c', 'd')]", True),
+    ("a dict of lists", "TABLE = {'a': [1, 2], ('b', 1): {'c': None}}", True),
+    ("a set", "NAMES = {'a', 'b'}", True),
+    ("a compiled pattern", "ATOM = re.compile(r'%(?:[mdHIMS]strict|[-:].|[\\w%])')", True),
+    ("a compiled pattern with flags", "ATOM = re.compile('a', re.I | re.M)", True),
+    ("a compiled pattern with a flags keyword", "ATOM = re.compile('a', flags=re.DOTALL)", True),
+    ("a call", "VALUE = sorted([2, 1])", False),
+    ("a call inside a list", "VALUE = [len('a')]", False),
+    ("a name", "VALUE = unittest", False),
+    ("an attribute", "VALUE = unittest.TestCase", False),
+    ("a binary operation", "VALUE = 'a' * 3", False),
+    ("an f-string", "VALUE = f'{unittest}'", False),
+    ("unpacking in a list", "VALUE = [*'ab']", False),
+    ("unpacking in a dict", "VALUE = {**{}}", False),
+    ("an unhashable key", "VALUE = {[1]: 2}", False),
+    ("an unhashable member", "VALUE = {[1]}", False),
+    ("a comprehension", "VALUE = [i for i in (1, 2)]", False),
+    ("a lambda", "VALUE = lambda: 1", False),
+    ("a pattern from a name", "ATOM = re.compile(unittest.__name__)", False),
+    ("a pattern with a called flag", "ATOM = re.compile('a', int('2'))", False),
+    ("another function of re", "ATOM = re.sub('a', 'b', 'c')", False),
+    ("an attribute target", "unittest.TestCase.maxDiff = None", False),
+    ("a subscript target", "re.__dict__['x'] = 1", False),
+    ("a tuple target", "A, B = 1, 2", False),
+    ("an annotated constant", "LIMIT: int = 3", False),
+    ("an augmented assignment", "LIMIT = 1\nLIMIT += 1", False),
+    ("a name pytest reads", "pytest_plugins = ['tests.helpers']", False),
+    ("pytestmark", "pytestmark = 'slow'", False),
+    ("a dunder", "__test__ = False", False),
+    ("a hook name", "setup_module = None", False),
+    ("collect_ignore", "collect_ignore = ['x.py']", False),
+    ("load_tests", "load_tests = None", False),
+):
+    expect(f"E: new test file with {label}", pydiff.harmless_new_test_module(NEW_FILE.format(constant)), want)
+    # the stores rule still flags a store outside the module's own names, and a `compile` call that is not the exempted form
+    flagged = label in ("an attribute target", "a subscript target", "a pattern from a name", "a pattern with a called flag")
+    expect(f"E: new test file with {label}: stores rule", pydiff.new_global_effects("", NEW_FILE.format(constant)), flagged)
+# `re` must be the standard module, bound by `import re` and nothing else
+for label, text, want in (
+    ("re imported from elsewhere", "from tests import helpers as re\n\nATOM = re.compile('a')\n", False),
+    ("re rebound", "import re\n\nATOM = re.compile('a')\nre = None\n", False),
+    ("re as a parameter", "import re\n\nATOM = re.compile('a')\n\n\ndef helper(re):\n    return re\n", False),
+    ("re under another name", "import re as regex\n\nATOM = regex.compile('a')\n", False),
+    ("no import of re", "ATOM = re.compile('a')\n", False),
+    ("plain", "import re\n\nATOM = re.compile('a')\n", True),
+):
+    expect(f"E: new test file, {label}", pydiff.harmless_new_test_module(text), want)
+    expect(f"E: new test file, {label}: stores rule", pydiff.new_global_effects("", text), not want)
+# inside a function the stores rule is as strict as before
+expect("E: re.compile inside a new test", effects(TESTS + METHOD.format("        import re\n        x = re.compile('a')")), True)
+
 # calls and tricks that change shared state without a store statement
 for label, body in (
     ("clear on a class table", "import sqlglot\nsqlglot.Parser.FUNCTIONS.clear()"),
@@ -309,6 +369,59 @@ expect("L: a form feed in a line does not shift the line numbers", pydiff.edit_l
     L_OLD.replace("import unittest\n", "import unittest\nFF = '\x0c'\n"),
     L_OLD.replace("import unittest\n", "import unittest\nFF = '\x0c'\n").replace("Parser.FUNCTIONS = ORIGINAL", "pass")), True)
 
+# ---- M: a new definition that fails when the module is imported ---------------
+
+M_BASE = "import unittest\nfrom unittest import mock\nfrom sqlglot.dialects.dialect import Dialect\nfrom tests.helpers import Validator, load\n\n\nclass Base(unittest.TestCase):\n    def test_a(self):\n        pass\n"
+
+
+def m_added(text, base=M_BASE):
+    return pydiff.only_new_definitions(base, base + text, {"Base::test_a"})
+
+
+CLASS = "\n\nclass T({}):\n    def test_b(self):\n        pass\n"
+for label, bases, want in (
+    ("no base", "", True),
+    ("object", "object", True),
+    ("a class of the module", "Base", True),
+    ("unittest.TestCase", "unittest.TestCase", True),
+    ("a class imported from the tests", "Validator", True),
+    ("a name nothing binds", "NoSuchBase", False),
+    ("an imported module", "mock", False),
+    ("an imported function", "load", False),
+    ("a class of sqlglot, whose metaclass acts", "Dialect", False),
+    ("an attribute of another module", "mock.Mock", False),
+    ("two bases may have no consistent order", "unittest.TestCase, Base", False),
+    ("a repeated base", "Base, Base", False),
+    ("a call", "type('B', (), {})", False),
+):
+    expect("M: new class, " + label, m_added(CLASS.format(bases).replace("T()", "T")), want)
+expect("M: a base defined further down does not exist yet", pydiff.only_new_definitions(
+    M_BASE, M_BASE.replace("\n\nclass Base", "\n\nclass T(Base):\n    def test_b(self):\n        pass\n\n\nclass Base"), {"Base::test_a"}), False)
+expect("M: a base of the module that is itself plain", m_added(CLASS.format("Mid"), M_BASE + "\n\nclass Mid(Base):\n    pass\n"), True)
+expect("M: a base of the module with two bases", m_added(CLASS.format("Mid"), M_BASE + "\n\nclass Mid(Base, object):\n    pass\n"), False)
+expect("M: a base of the module with a subclass hook", m_added(
+    CLASS.format("Mid"), M_BASE + "\n\nclass Mid(Base):\n    def __init_subclass__(cls):\n        raise TypeError\n"), False)
+expect("M: a base rebound after its class statement", m_added(CLASS.format("Base"), M_BASE + "\nBase = None\n"), False)
+expect("M: unittest bound to something else", m_added(CLASS.format("unittest.TestCase"), M_BASE + "\nunittest = None\n"), False)
+expect("M: after a star import any name may be another thing", m_added(CLASS.format("Base"), M_BASE + "\nfrom os import *\n"), False)
+expect("M: a decorator on a new def", m_added("\n\n@mock.patch('x')\ndef helper(a):\n    return a\n"), False)
+expect("M: a default that runs", m_added("\n\ndef helper(a=load('x')):\n    return a\n"), False)
+expect("M: a keyword on a class", m_added("\n\nclass T(Base, metaclass=type):\n    pass\n"), False)
+NEW_FILE = "import unittest\nfrom sqlglot import {}\n\n\nclass T(unittest.TestCase):\n    def test_a(self):\n        pass\n"
+RESOLVES = {("unittest", None), ("sqlglot", ("exp",))}
+
+
+def resolves(module, names):
+    return (module, tuple(names) if names else None) in RESOLVES
+
+
+expect("M: new file, imports that can succeed", pydiff.harmless_new_test_module(NEW_FILE.format("exp"), resolves), True)
+expect("M: new file, an import that cannot", pydiff.harmless_new_test_module(NEW_FILE.format("nothing"), resolves), False)
+expect("M: new file, nobody asked", pydiff.harmless_new_test_module(NEW_FILE.format("nothing")), True)
+expect("M: new file, a base nothing binds", pydiff.harmless_new_test_module(NEW_FILE.format("exp").replace("unittest.TestCase", "Missing")), False)
+expect("M: new file, a base imported from the tests", pydiff.harmless_new_test_module(
+    "from tests.dialects.test_dialect import Validator\n\n\nclass T(Validator):\n    def test_a(self):\n        self.validate_identity('SELECT 1')\n"), True)
+
 # ---- F: a new name must not change what existing code finds ---------------
 
 expect("F: new global is a builtin", added("\n\ndef set(*args):\n    return {'x'}\n"), False)
@@ -439,6 +552,10 @@ for name in sorted(os.listdir(os.path.join(HERE, "kinds_seeds"))):
 for name in sorted(os.listdir(os.path.join(HERE, "kinds_seeds"))):
     if name.startswith(("K_", "L_")):
         expect("seed " + name[:-6], seed(name[:-6]).select_all, True)
+plan = seed("M_undefined_base")
+expect("seed M: not 'only new tests'", any("only new tests" in note for note in plan.notes), False)
+expect("seed M: the tests of the file run", plan.candidates & covmap.tests_of_file("tests/test_helper.py"), covmap.tests_of_file("tests/test_helper.py"))
+expect("seed M: and nothing is selected unchecked", (plan.select_all, plan.unverified), (False, 0))
 
 TYPING = "tests/test_typing.py::TestTyping::test_no_redundant_expression_metadata"
 for name in sorted(os.listdir(os.path.join(HERE, "kinds_seeds"))):
@@ -461,6 +578,47 @@ def deleted_file_patch(path):
             f"@@ -1,{len(lines)} +0,0 @@\n" + body)
 
 
+NEW_TEST_FILE = "import unittest\n{}\n\n\nclass T(unittest.TestCase):\n    def test_a(self):\n        self.assertEqual(1, 1)\n"
+for line in (
+    "from sqlglot import nothing",
+    "import sqlglot.nothing",
+    "from sqlglot.nothing import exp",
+    "from tests.helpers import nothing",
+    "from tests.dialects.test_dialect import Validator, Nothing",
+):
+    plan = plan_for(new_file_patch("tests/test_new_import.py", NEW_TEST_FILE.format(line)))
+    expect("M: a new test file with an import that cannot succeed, " + line, plan.select_all, True)
+for line in (
+    "from sqlglot import exp, parse_one\nfrom tests.helpers import assert_logger_contains",
+    "from sqlglot.dialects import BigQuery, Hive",  # handed out by the module's __getattr__
+    "from sqlglot.optimizer import optimize\nfrom sqlglot.optimizer.qualify import qualify",
+    "from sqlglot.expressions import Column, convert",  # bound by star imports
+    "import sqlglot.expressions.core as core\nimport sqlglot.dialects",
+    "from tests.dialects.test_dialect import Validator",
+    "from sqlglot import optimizer",  # a submodule
+    "from decimal import Decimal\nfrom unittest import mock\nimport pandas as pd",
+):
+    plan = plan_for(new_file_patch("tests/test_new_import.py", NEW_TEST_FILE.format(line)))
+    expect("M: a new test file whose imports can succeed, " + line.split("\n")[0], (plan.select_all, plan.candidates), (False, 0))
+
+
+def appended(path, addition):
+    """A patch that adds text at the end of a file of the pinned tree."""
+    import difflib
+
+    with open(os.path.join(ROOT, path), encoding="utf-8", newline="") as handle:
+        old = handle.read().splitlines(keepends=True)
+    body = "".join(difflib.unified_diff(old, old + addition.splitlines(keepends=True), "a/" + path, "b/" + path, n=3))
+    return f"diff --git a/{path} b/{path}\n" + body
+
+
+both = appended("sqlglot/time.py", "\n\ndef zz_new_helper():\n    return 1\n") + new_file_patch(
+    "tests/test_new_import.py", NEW_TEST_FILE.format("from sqlglot.time import zz_new_helper"))
+expect("M: a name the same patch adds is not judged", plan_for(both).select_all, False)
+both = new_file_patch("sqlglot/zz_new_module.py", "VALUE = 1\n") + new_file_patch(
+    "tests/test_new_import.py", NEW_TEST_FILE.format("from sqlglot.zz_new_module import VALUE"))
+expect("M: a module the same patch adds is not judged", any("does more than define tests" in note for note in plan_for(both).notes), False)
+
 everything = covmap.all
 plan = plan_for(new_file_patch("tests/test_new_ok.py", "import unittest\n\n\nclass TestNew(unittest.TestCase):\n    def test_a(self):\n        self.assertEqual(1, 1)\n"))
 expect("B: a harmless new test file keeps its own rule", (plan.candidates, plan.select_all), (0, False))
@@ -480,5 +638,45 @@ if covmap._dirs["names"] is not None:  # with the names of the import attempts; 
     expect("B: a file nobody lists, and nobody imports", (plan.candidates, plan.select_all), (0, False))
     plan = plan_for(new_file_patch("docs/zz_note.txt", "x" + chr(10)))
     expect("B: a note in a new directory", (plan.candidates, plan.select_all), (0, False))
+
+# ---- the names half of dirs.json: only the tests that ask for a name or list a directory notice a new file ----
+
+def empty_deleted_patch(path):
+    return f"diff --git a/{path} b/{path}
+deleted file mode 100644
+index e69de29..0000000
+"
+
+
+def config_patch(path, text):
+    return new_file_patch(path, text)
+
+
+if covmap._dirs["names"] is not None:
+    plan = plan_for(new_file_patch("sqlglot/zz_unasked.py", "raise RuntimeError
+"))
+    expect("N: a new module that nobody asks for", (plan.candidates, plan.select_all), (0, False))
+    for where in ("sqlglot/dialects", "sqlglot/optimizer", "tests", "tests/dialects", ""):
+        plan = plan_for(new_file_patch((where + "/" if where else "") + "zz_unasked.py", "raise RuntimeError
+"))
+        expect("N: a new module that nobody asks for, in '" + where + "'", (plan.candidates, plan.select_all), (0, False))
+    plan = plan_for(new_file_patch("sqlglot/dialects/myqsl.py", "raise RuntimeError
+"))
+    expect("N: a dialect name given as a string by one test", (0 < plan.candidates.bit_count() < 10, plan.select_all), (True, False))
+    plan = plan_for(new_file_patch("sqlglot/_version.py", "raise RuntimeError
+"))
+    expect("N: a name every importer of sqlglot asks for", plan.candidates.bit_count() >= 1600, True)
+    plan = plan_for(new_file_patch("json.py", "raise RuntimeError
+"))
+    expect("N: a module that shadows the standard one every test loads", plan.candidates, everything)
+    plan = plan_for(empty_deleted_patch("tests/dialects/__init__.py"))
+    dialect_test = next(number for number, name in enumerate(covmap.ids) if name.startswith("tests/dialects/"))
+    expect("N: the package tests.dialects loses its __init__.py", bool(plan.candidates >> dialect_test & 1), True)
+    expect("N: and it is not every test", plan.candidates != everything, True)
+    for path in ("pytest.toml", ".pytest.toml", "tests/pytest.toml", "tests/dialects/pytest.ini", "tests/pyproject.toml", "tests/setup.cfg"):
+        plan = plan_for(new_file_patch(path, "[pytest]
+addopts = -x
+"))
+        expect("N: pytest finds its configuration by name: " + path, plan.select_all, True)
 
 print(f"{checks} checks passed")
