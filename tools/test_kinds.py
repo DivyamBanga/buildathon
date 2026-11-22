@@ -543,6 +543,12 @@ for name in ("C_setup_module", "C_setup_method"):
     expect("seed " + name + ": the tests of the file, unchecked", seed(name).unverified & TIME_TESTS, TIME_TESTS)
 for hook in ("def teardown_class(cls):", "def teardown_function(f):", "def setup_class(cls):", "def teardown_method(self):", "def setUpModule():"):
     expect("C: " + hook, plan_for(comment_patch("tests/test_time.py", hook)).unverified & TIME_TESTS, TIME_TESTS)
+# pytest_plugins in a test module or in a test package: its hooks reach the tests of every file
+for name in ("C_pytest_plugins_self", "C_pytest_plugins_package"):
+    expect("seed " + name + ": every test", seed(name).select_all, True)
+expect("C: pytest_plugins names a helper", plan_for(comment_patch("tests/test_time.py", "pytest_plugins = ['tests.helpers']")).select_all, True)
+plan = plan_for(comment_patch("sqlglot/helper.py", "# pytest_plugins"))
+expect("C: pytest_plugins outside tests/", (plan.candidates, plan.select_all), (0, False))
 for name in sorted(os.listdir(os.path.join(HERE, "kinds_seeds"))):
     if name.startswith("E_"):
         plan = seed(name[:-6])
@@ -681,5 +687,70 @@ if covmap._dirs["names"] is not None:
     for path in ("pytest.toml", ".pytest.toml", "tests/pytest.toml", "tests/dialects/pytest.ini", "tests/pyproject.toml", "tests/setup.cfg"):
         plan = plan_for(new_file_patch(path, "[pytest]\naddopts = -x\n"))
         expect("N: pytest finds its configuration by name: " + path, plan.select_all, True)
+
+# ---- P: a binary patch to a file that is not code -------------------------------
+
+def binary_patch(path, new=True):
+    head = "new file mode 100644\n" if new else ""
+    return f"diff --git a/{path} b/{path}\n{head}index 0000000..1234567\nGIT binary patch\nliteral 1\nIcmZPo000\n\n"
+
+
+plan = plan_for(binary_patch("tests/fixtures/zz_logo.png"))
+expect("P: a new image nobody lists", (plan.select_all, plan.candidates, plan.unverified), (False, 0, 0))
+for path in ("docs/logo.png", "sqlglot.png", "posts/zz.jpg", "tests/fixtures/notes.bin"):
+    plan = plan_for(binary_patch(path))
+    expect("P: a new binary file that is not code: " + path, (plan.select_all, plan.candidates, plan.unverified), (False, 0, 0))
+for path in ("sqlglot/zz.dat", "sqlglot/dialects/zz.png", "zz.dist-info/RECORD", "tests/zz.egg-info/PKG-INFO", "docs/zz.egg"):
+    plan = plan_for(binary_patch(path))
+    expect("P: a binary file in the package or of a distribution: " + path, plan.select_all, True)
+# the main session's seeds, made with `git diff --binary` against the pinned tree
+EXECUTOR = covmap.tests_of_file("tests/test_executor.py")
+for name, want in (("P_bin_new", 0), ("P_bin_edit", 0), ("P_bin_mixed", 0), ("P_bin_gz", EXECUTOR), ("P_bin_gz_same", EXECUTOR)):
+    plan = seed(name)
+    expect("seed " + name, (plan.select_all, plan.candidates, plan.unverified), (False, want, want))
+gone = (
+    "diff --git a/posts/onboarding_images/lineage_img.png b/posts/onboarding_images/lineage_img.png\n"
+    "deleted file mode 100644\nindex 1234567..0000000\nGIT binary patch\nliteral 0\nHcmV?d00001\n\n"
+)
+plan = plan_for(gone)
+expect("P: an image deleted", (plan.select_all, plan.candidates, plan.unverified), (False, 0, 0))
+# every table file of the two TPC directories is read by the class setup of the executor tests (DuckDB reads it
+# itself, which no audit hook sees): the map must name every test of that class for each of them
+for directory in ("tests/fixtures/optimizer/tpc-h", "tests/fixtures/optimizer/tpc-ds"):
+    for file_name in sorted(os.listdir(os.path.join(ROOT, directory))):
+        if file_name.endswith(".csv.gz"):
+            expect("P: readers of " + directory + "/" + file_name, (covmap.opened(directory + "/" + file_name) or 0) & EXECUTOR, EXECUTOR)
+opened_paths = sorted(p for p in covmap._opens if not p.endswith((".py", ".pyc", ".so")) and "__pycache__" not in p)
+if opened_paths:
+    path = opened_paths[0]
+    plan = plan_for(binary_patch(path, new=False))
+    expect("P: a binary file a test opens: those tests, unchecked", (plan.select_all, plan.candidates != 0, plan.candidates == plan.unverified), (False, True, True))
+    expect("P: and exactly the tests that open it", plan.candidates, covmap.opened(path))
+for path in ("sqlglot/zz.so", "sqlglot/zz.pyc", "x.pth", "sqlglot/__pycache__/a.cpython-313.pyc", "sqlglot/zz.cpython-313-x86_64-linux-gnu.so.1", "pytest.ini",
+             "tests/test_notes.txt", "tests/dialects/test_a.txt"):
+    expect("P: " + path + " may be code", plan_for(binary_patch(path)).select_all or plan_for(binary_patch(path)).candidates != 0, True)
+
+
+# a class named like a built-in dialect, defined where a test runs: the registry files it under that name
+for name in ("K_dialect_name_in_test", "K_dialect_name_in_setup", "K_dialect_name_in_helper"):
+    expect("seed " + name + ": every test", seed(name).select_all, True)
+DIALECT_TEST = "import unittest\nfrom sqlglot import Dialect\n\n\nclass T(unittest.TestCase):\n    def test_a(self):\n        class {}(Dialect):\n            pass\n\n        self.assertTrue(True)\n"
+for class_name, everything in (("MySQL", True), ("Mysql", True), ("DUCKDB", True), ("Dialect", True), ("Spark2", True), ("MyDialect", False), ("Custom", False), ("TestMySQL", False), ("MySQLish", False)):
+    plan = plan_for(new_file_patch("tests/dialects/test_zz_custom.py", DIALECT_TEST.format(class_name)))
+    expect("K: a new test defines class " + class_name, plan.select_all, everything)
+plan = plan_for(comment_patch("tests/test_time.py", "class Snowflake: pass"))
+expect("K: the name alone decides, also in an edited file", plan.select_all, True)
+plan = plan_for(comment_patch("sqlglot/helper.py", "class Snowflake: pass"))
+expect("K: outside tests/ the import-time rules judge a new class", plan.select_all, False)
+# no class statement of the pinned tests has such a name
+import ast as _ast  # noqa: E402
+taken = []
+for directory, _, names in os.walk(os.path.join(ROOT, "tests")):
+    for file_name in names:
+        if file_name.endswith(".py"):
+            with open(os.path.join(directory, file_name), "rb") as handle:
+                tree = _ast.parse(handle.read())
+            taken += [node.name for node in _ast.walk(tree) if isinstance(node, _ast.ClassDef) and node.name.upper() in analyze._registry_names(ROOT)]
+expect("K: no class of the pinned tests is named like a built-in dialect", taken, [])
 
 print(f"{checks} checks passed")

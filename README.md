@@ -63,7 +63,11 @@ the patched code**, and selects the ones that fail.
    twins), select every test of that file unchecked, and every test that
    imports it when it is a helper module. Added and removed lines count. The
    runner uses unittest, which ignores all of these, so running the test says
-   nothing. (A new or changed `conftest.py` and the pytest configuration files
+   nothing. A changed line that names `pytest_plugins` selects every test:
+   pytest registers what it names (the file itself, if it names itself) as
+   plugins when it imports the file as a test module or as a test package, and
+   their hooks then act on the whole run. (A new or changed `conftest.py` and
+   the pytest configuration files
    select everything, as before. So does a `pyproject.toml` or `setup.cfg`, at the
    root or under `tests/`, that appears, vanishes, moves, or is edited so that
    pytest's own loader raises on it or finds pytest settings in either text;
@@ -92,7 +96,13 @@ the patched code**, and selects the ones that fail.
    tests that reads as a class (`Validator`). A name nothing binds, or a base
    defined further down, fails the whole file when it is imported; a class of
    sqlglot may register the subclass; two bases may have no consistent method
-   resolution order. Otherwise the file
+   resolution order. Inside a test, a helper or `setUp` a class statement is
+   not judged that way (the tests of the pinned commit define their own
+   dialects and expressions there), with one exception: an added class
+   statement anywhere under `tests/` whose name is that of a built-in dialect
+   (a member of the enum `Dialects`, in any case) selects every test, since
+   the metaclass of `Dialect` files a subclass under its name and the new one
+   would stand in for the built-in dialect in every later test. Otherwise the file
    counts as changed, and its own tests run as for any edited test file.
    A new test file must in addition hold no import that is certain to fail,
    or it selects every test: a module of sqlglot or of the tests for which the
@@ -118,6 +128,14 @@ the patched code**, and selects the ones that fail.
    does not have) is not an edit: the rule above judges it, and its own
    `finally` or `tearDown` only undoes what it did itself. Of one that is
    removed as a whole, only the stores still count.
+
+   **A binary patch to a file that is not code** (`GIT binary patch`, `Binary
+   files differ`) is not applied here, so a child could not be given the new
+   bytes. When neither path names code (`.py`, `.pyi`, `.pyc`, `.so`, `.pth`,
+   an archive, a pytest configuration file, `__pycache__`), the tests that open
+   the file (`opens.json`) and, if it appears, vanishes or moves, those that list
+   its directory or ask for its name are selected unchecked; with no such test
+   the commit selects nothing instead of every test.
 
    **A file that appears or vanishes** changes what its directory lists. Two
    kinds of test can notice (`dirs.json`, from a run of every test alone under
@@ -400,7 +418,11 @@ the patched code**, and selects the ones that fail.
        result; the others are executed.
    - The executor tests' class setup parses every TPC table from CSV. For a
      patch that touches nothing that setup runs, the tables are built once and
-     shared by the children. A child that imports the patched tree afresh
+     shared by the children. The rows themselves are parsed when the image is
+     built, by that same setup (`selector/prebuild.py`, a `RUN` step of the
+     Dockerfile), and kept with a digest of what they were parsed from (the
+     setup's code, the two schemas, the bytes of every fixture file); a batch
+     takes them from there while the digest matches and parses otherwise. A child that imports the patched tree afresh
      cannot take the tables (their class may have changed), but for a patch
      that touches no file outside `sqlglot/` the rows are what they were:
      the files and the test code that parses them are untouched. Such a child

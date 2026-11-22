@@ -960,7 +960,7 @@ class Coordinator:
             if self.record_failed:
                 return False
             try:
-                runner.build_executor_tables()
+                runner.build_executor_tables(os.path.join(MAPS, "exectables.bin"))
                 runner.load_duckdb_answers(os.path.join(MAPS, "duckdb.bin"))
                 runner.load_executor_memo(os.path.join(MAPS, "execmemo.bin"))
                 runner.EXECUTOR_QUERIES = runner.read_executor_queries(os.path.join(MAPS, "execqueries.bin"))
@@ -1105,6 +1105,14 @@ class Coordinator:
             bit in self.memo_cost and self.bit_cost[bit] - self.memo_cost[bit] > 4.0 * PROBE_COST
             for bit in job.candidates
         )
+        if plan.narrowed:
+            # Tests were left out as unable to see the change to a class or
+            # module body. That is only true if the module still imports, and
+            # importing it is what the comparison does first. It is asked for
+            # also when the narrowing left no candidate at all: a child would
+            # then import the test files of the tests left out, which does not
+            # import a module they load on demand.
+            return True
         if not plan.import_candidates:
             # Nothing to narrow down. A commit can go the clean way all the same:
             # the changed body of a function that already ran while the tests were
@@ -1114,11 +1122,6 @@ class Coordinator:
             # costs: not when the changed lines themselves are run by (nearly)
             # every recorded query, nor when few fixture cases reach them anyway.
             return for_results and self.results_saving(job) > 2.0 * PROBE_COST
-        if plan.narrowed:
-            # Tests were left out as unable to see the change to a class or
-            # module body. That is only true if the module still imports, and
-            # importing it is what the comparison does first.
-            return True
         if for_results:
             return True
         bits = job.candidates
@@ -1186,10 +1189,19 @@ class Coordinator:
             why = run.fatal or (result or {}).get("inconclusive") or "no narrower set"
             plan.note(f"import state: {why}")
             broken = (result or {}).get("failed") or []
-            if result is None or run.fatal is not None or broken or result.get("widen") or plan.redefined:
+            if (
+                result is None
+                or run.fatal is not None
+                or broken
+                or result.get("widen")
+                or plan.redefined
+                or plan.narrowed
+            ):
                 # The patched package does not import as before (or that could
                 # not be found out): every test that imports a changed or a
-                # broken module is a candidate again.
+                # broken module is a candidate again. The same when tests had
+                # been left out on the static reading of the patch and the
+                # comparison, which alone confirms that reading, gave no answer.
                 wide = plan.candidates | plan.import_wide
                 for path in broken:
                     wide |= self.covmap.file_any(path)
