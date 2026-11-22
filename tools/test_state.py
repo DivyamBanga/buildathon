@@ -215,6 +215,45 @@ expect("a class whose metaclass defines equality has no name", state.key_names(N
 expect("neither has an object", state.key_names(object()), None)
 expect("nor a tuple that holds one", state.key_names((1, object())), None)
 
+
+def shapes(new_source, old_source=BASE):
+    """(attribute, reason, shape) of the names added or removed; the shape is what CovMap.unobservable reads."""
+    comparer = state.Comparer(world(old_source), world(new_source), "/root")
+    return sorted((row[3], row[4], row[8]) for row in comparer.run() if row[4] in ("added", "removed"))
+
+
+ERR = "\nclass Err(Exception):\n    pass\n"
+expect("added function", shapes(BASE + "\ndef extra():\n    return 1\n"), [("extra", "added", "")])
+expect("added plain class", shapes(BASE + "\nclass Plain:\n    pass\n"), [("Plain", "added", "")])
+expect("added class with a base of the package", shapes(BASE + "\nclass Sub(Base):\n    pass\n"), [("Sub", "added", "R")])
+expect("added class with a metaclass (an enum)", shapes(BASE + "\nclass Other(enum.Enum):\n    A = 1\n"), [("Other", "added", "R")])
+expect("a standard-library module that is new to every namespace", shapes(BASE + "\nimport textwrap\n"), [("textwrap", "added", "")])
+import types  # noqa: E402
+
+comparer_ = state.Comparer(world(BASE), world(BASE), "/root")
+expect("another module that is new to every namespace", comparer_._risky(types.ModuleType("zz_outside"), "pkg.mod", world(BASE)), True)
+
+class Dialect:
+    pass
+
+
+class Sub(Dialect):
+    pass
+
+
+expect("a dialect class bound in a dialect module", comparer_._risky(Sub, "pkg.dialects.zz", world(BASE)), True)
+expect("a plain class bound in a dialect module", comparer_._risky(textwrap.TextWrapper, "pkg.dialects.zz", world(BASE)), False)
+expect("a dialect class bound elsewhere", comparer_._risky(Sub, "pkg.zz", world(BASE)), False)
+expect("a standard-library module with effects", comparer_._risky(types.ModuleType("this"), "pkg.mod", world(BASE)), True)
+expect("a module another name binds", shapes(BASE + "\nimport enum as en\n"), [("en", "added", "")])
+expect("a standard-library module no namespace binds any more", shapes(BASE.replace("import functools\n", "").replace("half = functools.partial(helper, scale=0.5)", "half = helper")), [("functools", "removed", "")])
+expect(
+    "an attribute added to a class with a base from outside",
+    shapes(BASE + ERR.replace("pass", "EXTRA = 1"), BASE + ERR),
+    [("EXTRA", "added", "F")],
+)
+expect("an attribute added to a plain class", shapes(BASE.replace("FLAG = False", "FLAG = False\n    EXTRA = 1")), [("EXTRA", "added", "")])
+
 expect(
     "a module that binds its own builtins",
     differences(BASE.replace("LIMIT = 10\n", "LIMIT = 10\n__builtins__ = {**__builtins__, 'any': all}\n")),
@@ -228,5 +267,55 @@ changed = [key for key, value in state.outside_state().items() if value != befor
 builtins.any = kept
 expect("a builtin replaced for everyone", changed, ["the builtins"])
 expect("and put back", state.outside_state(), before)
+
+# a filter or a handler on the package's logger or on the root: the tests that watch the log see other records
+import logging  # noqa: E402
+
+
+def drop(record):
+    return False
+
+
+for label, target, add, remove in (
+    ("a filter on the package's logger", logging.getLogger(state.PACKAGE), "addFilter", "removeFilter"),
+    ("a filter on the root logger", logging.root, "addFilter", "removeFilter"),
+):
+    getattr(target, add)(drop)
+    changed = [key for key, value in state.outside_state().items() if value != before[key]]
+    getattr(target, remove)(drop)
+    expect(label, changed, ["logging"])
+for label, target in (("a handler on the package's logger", logging.getLogger(state.PACKAGE)), ("a handler on the root logger", logging.root)):
+    handler = logging.NullHandler()
+    target.addHandler(handler)
+    changed = [key for key, value in state.outside_state().items() if value != before[key]]
+    target.removeHandler(handler)
+    expect(label, changed, ["logging"])
+expect("and all put back", state.outside_state(), before)
+
+# the arithmetic context, the warning filters by what they say, the working directory
+import decimal  # noqa: E402
+import warnings  # noqa: E402
+
+context = decimal.getcontext()
+context.prec, kept = context.prec - 1, context.prec
+changed = [key for key, value in state.outside_state().items() if value != before[key]]
+context.prec = kept
+expect("the precision of Decimal arithmetic", changed, ["the decimal context"])
+context.rounding, kept = decimal.ROUND_FLOOR if context.rounding != decimal.ROUND_FLOOR else decimal.ROUND_CEILING, context.rounding
+changed = [key for key, value in state.outside_state().items() if value != before[key]]
+context.rounding = kept
+expect("its rounding", changed, ["the decimal context"])
+saved = list(warnings.filters)
+warnings.filters[:] = [("error", None, UserWarning, None, 0)] + saved[1:] if saved else [("error", None, UserWarning, None, 0)]
+same_count = len(warnings.filters) == len(saved)
+changed = [key for key, value in state.outside_state().items() if value != before[key]]
+warnings.filters[:] = saved
+expect("a warning filter put in the place of another" if same_count else "a warning filter added", changed, ["warning filters"])
+here = os.getcwd()
+os.chdir(os.path.dirname(here) or here)
+changed = [key for key, value in state.outside_state().items() if value != before[key]]
+os.chdir(here)
+expect("the working directory", changed, ["the working directory"] if os.path.dirname(here) not in ("", here) else [])
+expect("and everything put back", state.outside_state(), before)
 
 print(f"{checks} checks passed")
